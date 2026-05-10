@@ -19,6 +19,89 @@ class ModelAnalyzer:
         self.model.to(self.device)
         self.model.eval() # 设置为评估模式
 
+    def compute_force_coefficients(self, num_points=1000):
+        """
+        计算升力系数 CL 和阻力系数 CD
+        通过对圆柱表面的压力和剪切应力进行积分
+        """
+        print("📊 正在计算升力系数 CL 和阻力系数 CD...")
+        
+        # 圆柱参数
+        radius = 0.2
+        diameter = 2 * radius
+        
+        # 在圆柱表面均匀采样点
+        theta = torch.linspace(0, 2*np.pi, num_points, dtype=torch.float32).unsqueeze(1).to(self.device)
+        x_surf = radius * torch.cos(theta)
+        y_surf = radius * torch.sin(theta)
+        t_surf = torch.zeros_like(x_surf)
+        
+        # 设置requires_grad以便计算导数
+        x_surf.requires_grad_(True)
+        y_surf.requires_grad_(True)
+        t_surf.requires_grad_(True)
+        
+        # 模型推理
+        inputs = torch.cat([x_surf, y_surf, t_surf], dim=1)
+        outputs = self.model(inputs)
+        u = outputs[:, 0:1]
+        v = outputs[:, 1:2]
+        p = outputs[:, 2:3]
+        
+        # 计算速度梯度（用于剪切应力）
+        u_x = torch.autograd.grad(u, x_surf, grad_outputs=torch.ones_like(u), create_graph=True)[0]
+        u_y = torch.autograd.grad(u, y_surf, grad_outputs=torch.ones_like(u), create_graph=True)[0]
+        v_x = torch.autograd.grad(v, x_surf, grad_outputs=torch.ones_like(v), create_graph=True)[0]
+        v_y = torch.autograd.grad(v, y_surf, grad_outputs=torch.ones_like(v), create_graph=True)[0]
+        
+        # 动力粘度（与训练时一致）
+        nu = 0.01
+        rho = 1.0  # 密度
+        
+        # 计算法向和切向单位向量
+        # 法向向量指向外部: n = (cosθ, sinθ)
+        n_x = torch.cos(theta)
+        n_y = torch.sin(theta)
+        
+        # 切向向量: t = (-sinθ, cosθ)  
+        t_x = -torch.sin(theta)
+        t_y = torch.cos(theta)
+        
+        # 计算剪切应力张量的法向分量
+        # τ_xx = 2*mu*u_x, τ_xy = mu*(u_y + v_x), τ_yy = 2*mu*v_y
+        mu = nu * rho  # 动力粘度
+        
+        # 剪切应力在法向方向的分量
+        tau_nx = 2*mu*u_x*n_x + mu*(u_y + v_x)*n_y
+        tau_ny = mu*(u_y + v_x)*n_x + 2*mu*v_y*n_y
+        
+        # 总应力（压力 + 剪切应力）
+        stress_x = -p * n_x + tau_nx
+        stress_y = -p * n_y + tau_ny
+        
+        # 积分计算合力
+        # ds = radius * dθ
+        dtheta = 2*np.pi / (num_points - 1)
+        ds = radius * dtheta
+        
+        Fx = torch.sum(stress_x * ds)
+        Fy = torch.sum(stress_y * ds)
+        
+        # 无量纲化系数
+        # CD = Fx / (0.5 * rho * U_inf^2 * diameter)
+        # CL = Fy / (0.5 * rho * U_inf^2 * diameter)
+        U_inf = 1.0
+        denominator = 0.5 * rho * U_inf**2 * diameter
+        
+        CD = Fx.item() / denominator
+        CL = Fy.item() / denominator
+        
+        print(f"📈 阻力系数 CD = {CD:.6f}")
+        print(f"📈 升力系数 CL = {CL:.6f}")
+        print(f"   (理论期望: CL ≈ 0, CD > 0)")
+        
+        return CL, CD
+
     def plot_streamlines_and_cp(self, save_path="img/analysis_result.png"):
         """
         绘制流线图 (Streamlines) 和 压力系数曲线 (Cp)

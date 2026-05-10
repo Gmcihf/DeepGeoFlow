@@ -42,6 +42,9 @@ def main():
     # 实例化分析器，读取刚才保存的文件
     analyzer = ModelAnalyzer('deep_geo_flow.pth')
     
+    # 计算升力系数和阻力系数
+    CL, CD = analyzer.compute_force_coefficients()
+    
     # 生成流线图和 Cp 曲线
     analyzer.plot_streamlines_and_cp()
     
