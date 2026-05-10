@@ -2,185 +2,262 @@ import torch
 import numpy as np
 import matplotlib.pyplot as plt
 import os
-from .model import DeepGeoNet
+from .model import DeepGeoNet # 确保路径正确
 
 class ModelAnalyzer:
     def __init__(self, model_path, device='cpu'):
-        """
-        初始化分析器
-        :param model_path: .pth 文件路径
-        :param device: 运行设备 (cpu 或 cuda)
-        """
         self.device = device
-        self.model = DeepGeoNet(layers=[3, 50, 50, 50, 3]) # 必须与训练时的结构一致
+        # 使用与训练时相同的网络结构: [3, 100, 100, 100, 100, 3]
+        # 输入: (x, y, t), 输出: (u, v, p)
+        self.model = DeepGeoNet(layers=[3, 100, 100, 100, 100, 3]) 
         self.load_model(model_path)
         print(f"✅ 模型已成功加载: {model_path}")
 
     def load_model(self, path):
-        """
-        安全加载模型权重
-        """
-        try:
-            # map_location 确保在 CPU 上也能加载 GPU 训练的模型
-            state_dict = torch.load(path, map_location=self.device)
-            self.model.load_state_dict(state_dict)
-            self.model.to(self.device)
-            self.model.eval() # 切换到推理模式
-        except Exception as e:
-            print(f"❌ 加载失败: {e}")
-            raise e
+        state_dict = torch.load(path, map_location=self.device)
+        self.model.load_state_dict(state_dict)
+        self.model.to(self.device)
+        self.model.eval() # 设置为评估模式
 
-    def predict(self, x, y, t):
+    def compute_force_coefficients(self, num_points=1000):
         """
-        执行预测
+        计算升力系数 CL 和阻力系数 CD
+        通过对圆柱表面的压力和剪切应力进行积分
         """
+        print("📊 正在计算升力系数 CL 和阻力系数 CD...")
+        
+        # 圆柱参数
+        radius = 0.2
+        diameter = 2 * radius
+        
+        # 在圆柱表面均匀采样点
+        theta = torch.linspace(0, 2*np.pi, num_points, dtype=torch.float32).unsqueeze(1).to(self.device)
+        x_surf = radius * torch.cos(theta)
+        y_surf = radius * torch.sin(theta)
+        t_surf = torch.zeros_like(x_surf)
+        
+        # 设置requires_grad以便计算导数
+        x_surf.requires_grad_(True)
+        y_surf.requires_grad_(True)
+        t_surf.requires_grad_(True)
+        
+        # 模型推理
+        inputs = torch.cat([x_surf, y_surf, t_surf], dim=1)
+        outputs = self.model(inputs)
+        u = outputs[:, 0:1]
+        v = outputs[:, 1:2]
+        p = outputs[:, 2:3]
+        
+        # 计算速度梯度（用于剪切应力）
+        u_x = torch.autograd.grad(u, x_surf, grad_outputs=torch.ones_like(u), create_graph=True)[0]
+        u_y = torch.autograd.grad(u, y_surf, grad_outputs=torch.ones_like(u), create_graph=True)[0]
+        v_x = torch.autograd.grad(v, x_surf, grad_outputs=torch.ones_like(v), create_graph=True)[0]
+        v_y = torch.autograd.grad(v, y_surf, grad_outputs=torch.ones_like(v), create_graph=True)[0]
+        
+        # 动力粘度（与训练时一致）
+        nu = 0.01
+        rho = 1.0  # 密度
+        
+        # 计算法向和切向单位向量
+        # 法向向量指向外部: n = (cosθ, sinθ)
+        n_x = torch.cos(theta)
+        n_y = torch.sin(theta)
+        
+        # 切向向量: t = (-sinθ, cosθ)  
+        t_x = -torch.sin(theta)
+        t_y = torch.cos(theta)
+        
+        # 计算剪切应力张量的法向分量
+        # τ_xx = 2*mu*u_x, τ_xy = mu*(u_y + v_x), τ_yy = 2*mu*v_y
+        mu = nu * rho  # 动力粘度
+        
+        # 剪切应力在法向方向的分量
+        tau_nx = 2*mu*u_x*n_x + mu*(u_y + v_x)*n_y
+        tau_ny = mu*(u_y + v_x)*n_x + 2*mu*v_y*n_y
+        
+        # 总应力（压力 + 剪切应力）
+        stress_x = -p * n_x + tau_nx
+        stress_y = -p * n_y + tau_ny
+        
+        # 积分计算合力
+        # ds = radius * dθ
+        dtheta = 2*np.pi / (num_points - 1)
+        ds = radius * dtheta
+        
+        Fx = torch.sum(stress_x * ds)
+        Fy = torch.sum(stress_y * ds)
+        
+        # 无量纲化系数
+        # CD = Fx / (0.5 * rho * U_inf^2 * diameter)
+        # CL = Fy / (0.5 * rho * U_inf^2 * diameter)
+        U_inf = 1.0  # 入口速度设为1.0
+        denominator = 0.5 * rho * U_inf**2 * diameter
+        
+        CD = Fx.item() / denominator
+        CL = Fy.item() / denominator
+        
+        print(f"📈 阻力系数 CD = {CD:.6f}")
+        print(f"📈 升力系数 CL = {CL:.6f}")
+        print(f"   (理论期望: CL ≈ 0, CD > 0)")
+        
+        return CL, CD
+
+    def plot_streamlines_and_cp(self, save_path="img/analysis_result.png"):
+        """
+        绘制流线图 (Streamlines) 和 压力系数曲线 (Cp)
+        使用直接的压力场计算 Cp，并进行量级检查
+        """
+        print("🎨 正在生成流线图和压力系数曲线...")
+        
+        # 确保img目录存在
+        os.makedirs('img', exist_ok=True)
+        
+        # 1. 生成网格数据
+        x = np.linspace(-1.0, 1.0, 200)
+        y = np.linspace(-1.0, 1.0, 200)
+        X, Y = np.meshgrid(x, y)  # 移除 indexing='ij' 参数
+        
+        # 展平并转为 Tensor
+        x_flat = torch.tensor(X.flatten(), dtype=torch.float32).unsqueeze(1).to(self.device)
+        y_flat = torch.tensor(Y.flatten(), dtype=torch.float32).unsqueeze(1).to(self.device)
+        # 对于稳态分析，设置时间t=0
+        t_flat = torch.zeros_like(x_flat).to(self.device)
+        
+        # 2. 模型推理
         with torch.no_grad():
-            inputs = torch.tensor(np.column_stack([x, y, t]), dtype=torch.float32)
+            inputs = torch.cat([x_flat, y_flat, t_flat], dim=1)  # 现在是3维输入
             outputs = self.model(inputs)
-            return outputs.numpy()
-
-    def plot_velocity_field(self, x_range, y_range, t_val=0.0, resolution=50):
-        """
-        绘制速度场
-        """
-        x = np.linspace(x_range[0], x_range[1], resolution)
-        y = np.linspace(y_range[0], y_range[1], resolution)
-        X, Y = np.meshgrid(x, y)
-        T = np.full_like(X, t_val)
-
-        u_pred, v_pred, p_pred = self.predict(X.ravel(), Y.ravel(), T.ravel()).T
-        U = u_pred.reshape(X.shape)
-        V = v_pred.reshape(Y.shape)
-
-        plt.figure(figsize=(10, 8))
-        plt.quiver(X, Y, U, V, scale=50)
-        plt.title('Velocity Field Prediction')
-        plt.xlabel('x')
-        plt.ylabel('y')
-        plt.grid(True)
-        plt.show()
-
-    def plot_pressure_field(self, x_range, y_range, t_val=0.0, resolution=50):
-        """
-        绘制压力场
-        """
-        x = np.linspace(x_range[0], x_range[1], resolution)
-        y = np.linspace(y_range[0], y_range[1], resolution)
-        X, Y = np.meshgrid(x, y)
-        T = np.full_like(X, t_val)
-
-        u_pred, v_pred, p_pred = self.predict(X.ravel(), Y.ravel(), T.ravel()).T
-        P = p_pred.reshape(X.shape)
-
-        plt.figure(figsize=(10, 8))
-        plt.contourf(X, Y, P, levels=20, cmap='viridis')
-        plt.colorbar(label='Pressure')
-        plt.title('Pressure Field Prediction')
-        plt.xlabel('x')
-        plt.ylabel('y')
-        plt.show()
-
-    def infer(self, x, y, t):
-        """
-        执行推理
-        :param x, y, t: 坐标张量 [N, 1]
-        :return: u, v, p 速度压力场
-        """
-        with torch.no_grad():
-            inputs = torch.cat([x, y, t], dim=1).to(self.device)
-            outputs = self.model(inputs)
-            return outputs[:, 0], outputs[:, 1], outputs[:, 2]
-
-    def analyze_flow_field(self, resolution=100, save_dir=None):
-        """
-        生成流场分析图：速度云图 + 深度几何能量分布
-        :param resolution: 网格分辨率
-        :param save_dir: 保存图片的目录路径，如果为None则只显示不保存
-        """
-        print("🔬 正在分析流场特征...")
-        
-        # 1. 生成网格
-        x = torch.linspace(-1, 1, resolution).reshape(-1, 1)
-        y = torch.linspace(-1, 1, resolution).reshape(-1, 1)
-        xx, yy = torch.meshgrid(x.squeeze(), y.squeeze(), indexing='ij')
-        
-        # 展平用于推理
-        x_flat = xx.reshape(-1, 1)
-        y_flat = yy.reshape(-1, 1)
-        t_flat = torch.zeros_like(x_flat)
-        
-        # 2. 推理
-        u, v, p = self.infer(x_flat, y_flat, t_flat)
-        
-        # 3. 计算深度几何特征 (模拟 Gamma 变换能量)
-        # 这里简单使用 exp(|u|) 模拟深度势垒能量分布
-        u_np = u.cpu().numpy()
-        v_np = v.cpu().numpy()
-        velocity_mag = np.sqrt(u_np**2 + v_np**2)
-        
-        # 深度能量 Z ~ exp(Velocity)
-        depth_energy = np.exp(velocity_mag) 
-
-        # 图1: 速度大小
-        plt.figure(figsize=(10, 8))
-        plt.tricontourf(x_flat.numpy().squeeze(), y_flat.numpy().squeeze(), velocity_mag, levels=20, cmap='viridis')
-        plt.title('Velocity Magnitude (|u|)')
-        plt.colorbar()
-        plt.xlabel('x')
-        plt.ylabel('y')
-        if save_dir is not None:
-            os.makedirs(save_dir, exist_ok=True)
-            plt.savefig(os.path.join(save_dir, 'velocity_magnitude.png'), dpi=300, bbox_inches='tight')
-        plt.show()
-        plt.close()
-        
-        # 图2: 深度能量 (你的理论特色)
-        plt.figure(figsize=(10, 8))
-        plt.tricontourf(x_flat.numpy().squeeze(), y_flat.numpy().squeeze(), depth_energy, levels=20, cmap='plasma')
-        plt.title('Depth Energy Field (exp(|u|))')
-        plt.colorbar()
-        plt.xlabel('x')
-        plt.ylabel('y')
-        if save_dir is not None:
-            plt.savefig(os.path.join(save_dir, 'depth_energy.png'), dpi=300, bbox_inches='tight')
-        plt.show()
-        plt.close()
-
-        # 图3: 速度向量图 (Quiver)
-        plt.figure(figsize=(10, 8))
-        # 降采样显示向量，避免太密
-        step = 5
-        plt.quiver(x_flat.numpy()[::step].squeeze(), y_flat.numpy()[::step].squeeze(), 
-                   u_np[::step].squeeze(), v_np[::step].squeeze(), 
-                   color='black', alpha=0.5)
-        plt.title('Vector Field')
-        plt.xlabel('x')
-        plt.ylabel('y')
-        plt.grid(True)
-        if save_dir is not None:
-            plt.savefig(os.path.join(save_dir, 'vector_field.png'), dpi=300, bbox_inches='tight')
-        plt.show()
-        plt.close()
-        
-        if save_dir is not None:
-            print(f"✅ 三张流场分析图已保存至: {save_dir}/")
-        
-    def check_gradients(self):
-        """
-        检查模型的梯度健康度 (防止梯度消失/爆炸)
-        """
-        print("📊 检查模型梯度...")
-        if self.model.training == False:
-            print("ℹ️ 当前处于推理模式 (eval)，无梯度信息是正常的。")
-            return
+            u_pred = outputs[:, 0].cpu().numpy().reshape(X.shape)
+            v_pred = outputs[:, 1].cpu().numpy().reshape(Y.shape)
+            p_pred = outputs[:, 2].cpu().numpy().reshape(X.shape)  # 压力场
             
-        grads = []
-        for name, param in self.model.named_parameters():
-            if param.grad is not None:
-                grads.append(param.grad.norm().item())
+        # 3. 计算速度幅值 (用于流线颜色)
+        Velocity = np.sqrt(u_pred**2 + v_pred**2)
         
-        if not grads:
-            print("⚠️ 未检测到梯度，请先进行一次前向/反向传播。")
+        # 4. 量级检查和调试信息
+        U_inf_actual = np.mean(Velocity[np.abs(X + 1.0) < 0.1])  # 左侧边界平均速度
+        p_max = np.max(p_pred)
+        p_min = np.min(p_pred)
+        p_range = p_max - p_min
+        
+        print(f"🔍 量级检查:")
+        print(f"   入口速度 U_inf ≈ {U_inf_actual:.6f}")
+        print(f"   压力范围: [{p_min:.6f}, {p_max:.6f}]")
+        print(f"   压力差: {p_range:.6f}")
+        
+        # 5. 计算压力系数 Cp = (p - p_ref) / (0.5 * rho * U_inf^2)
+        # 使用实际的入口速度进行归一化
+        U_inf = max(U_inf_actual, 1e-6)  # 避免除零
+        rho = 1.0
+        
+        # 参考压力 p_ref 使用远场平均压力（右侧边界）
+        far_field_mask = (X > 0.8)  # 右侧远场
+        if np.any(far_field_mask):
+            p_ref = np.mean(p_pred[far_field_mask])
         else:
-            print(f"平均梯度范数: {np.mean(grads):.4e}")
-            print(f"最大梯度范数: {np.max(grads):.4e}")
+            p_ref = 0.0
+        
+        dynamic_pressure = 0.5 * rho * U_inf**2
+        Cp_direct = (p_pred - p_ref) / dynamic_pressure
+        
+        print(f"   动压 = {dynamic_pressure:.6e}")
+        print(f"   Cp 范围: [{np.min(Cp_direct):.6f}, {np.max(Cp_direct):.6f}]")
+        
+        # 6. 提取圆柱表面的 Cp (半径 r=0.2)
+        theta = np.linspace(0, 2 * np.pi, 100)
+        r = 0.2
+        x_cyl = r * np.cos(theta)
+        y_cyl = r * np.sin(theta)
+        
+        # 插值获取圆柱表面的 Cp
+        from scipy.interpolate import griddata
+        points = np.hstack((X.reshape(-1, 1), Y.reshape(-1, 1)))
+        values = Cp_direct.reshape(-1)
+        Cp_cyl = griddata(points, values, np.hstack((x_cyl.reshape(-1, 1), y_cyl.reshape(-1, 1))), method='cubic')
+
+        # ==========================================
+        # 绘图设置
+        # ==========================================
+        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(18, 7))
+
+        # --- 左图：流线图 (Streamlines) ---
+        # 关键点：使用 vmin/vmax 强制固定颜色条范围
+        strm = ax1.streamplot(X, Y, u_pred, v_pred, color=Velocity, density=2, 
+                              cmap='viridis', linewidth=1, 
+                              arrowsize=1.5, minlength=0.1)
+        
+        # 绘制圆柱障碍物
+        circle = plt.Circle((0, 0), 0.2, color='red', alpha=0.5, zorder=10)
+        ax1.add_artist(circle)
+        
+        ax1.set_title(f'Streamlines (Color: Velocity Magnitude)', fontsize=14)
+        ax1.set_xlabel('X')
+        ax1.set_ylabel('Y')
+        ax1.set_aspect('equal')
+        ax1.set_xlim([-1, 1])
+        ax1.set_ylim([-1, 1])
+        
+        # 添加颜色条
+        cbar1 = fig.colorbar(strm.lines, ax=ax1)
+        cbar1.set_label('Velocity ||u||')
+
+        # --- 右图：圆柱表面压力系数 (Cp) ---
+        ax2.plot(theta, Cp_cyl, color='blue', linewidth=2, label=r'$C_p$ Distribution')
+        ax2.set_title(f'Pressure Coefficient ($C_p$) on Cylinder Surface', fontsize=14)
+        ax2.set_xlabel(r'Angle $\theta$ (radians)')
+        ax2.set_ylabel(r'$C_p = (p - p_{\infty}) / (0.5 \rho U_{\infty}^2)$')
+        ax2.set_xticks([0, np.pi/2, np.pi, 3*np.pi/2, 2*np.pi])
+        ax2.set_xticklabels(['0', r'$\pi/2$', r'$\pi$', r'$3\pi/2$', r'$2\pi$'])
+        ax2.grid(True, linestyle='--', alpha=0.6)
+        ax2.axhline(0, color='black', linewidth=0.8)
+        ax2.legend()
+
+        plt.tight_layout()
+        plt.savefig(save_path, dpi=300)
+        print(f"✅ 图表已保存至: {save_path}")
+        plt.show()
+
+    def plot_pressure_field(self, save_path="img/pressure_field.png"):
+        """
+        绘制压力场分布图
+        """
+        print("🎨 正在生成压力场分布图...")
+        
+        # 确保img目录存在
+        os.makedirs('img', exist_ok=True)
+        
+        # 1. 生成网格数据
+        x = np.linspace(-1.0, 1.0, 200)
+        y = np.linspace(-1.0, 1.0, 200)
+        X, Y = np.meshgrid(x, y)
+        
+        # 展平并转为 Tensor
+        x_flat = torch.tensor(X.flatten(), dtype=torch.float32).unsqueeze(1).to(self.device)
+        y_flat = torch.tensor(Y.flatten(), dtype=torch.float32).unsqueeze(1).to(self.device)
+        t_flat = torch.zeros_like(x_flat).to(self.device)
+        
+        # 2. 模型推理
+        with torch.no_grad():
+            inputs = torch.cat([x_flat, y_flat, t_flat], dim=1)
+            outputs = self.model(inputs)
+            p_pred = outputs[:, 2].cpu().numpy().reshape(X.shape)  # 压力场
+            
+        # 3. 绘制压力场
+        plt.figure(figsize=(10, 8))
+        contour = plt.contourf(X, Y, p_pred, levels=50, cmap='coolwarm')
+        plt.colorbar(contour, label='Pressure')
+        
+        # 绘制圆柱障碍物
+        circle = plt.Circle((0, 0), 0.2, color='black', alpha=0.8, zorder=10)
+        plt.gca().add_artist(circle)
+        
+        plt.title('Pressure Field Distribution', fontsize=16)
+        plt.xlabel('X')
+        plt.ylabel('Y')
+        plt.axis('equal')
+        plt.xlim([-1, 1])
+        plt.ylim([-1, 1])
+        
+        plt.savefig(save_path, dpi=300, bbox_inches='tight')
+        print(f"✅ 压力场图已保存至: {save_path}")
+        plt.show()

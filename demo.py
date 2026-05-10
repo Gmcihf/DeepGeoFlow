@@ -9,11 +9,12 @@ def main():
     print("🚀 初始化 DeepGeoFlow 求解器...")
     
     # --- 第一阶段：训练 ---
-    model = DeepGeoNet(layers=[3, 50, 50, 50, 3])
+    # 增加网络容量：[3, 100, 100, 100, 100, 3]
+    model = DeepGeoNet(layers=[3, 100, 100, 100, 100, 3])
     trainer = DeepGeoTrainer(model, nu=0.01, lr=1e-3)
     
-    # 训练 (演示用，步数较少)
-    history = trainer.train(num_epochs=2000)
+    # 增加训练轮数
+    history = trainer.train(num_epochs=4000)
     
     # 创建img文件夹
     os.makedirs('img', exist_ok=True)
@@ -41,14 +42,14 @@ def main():
     # 实例化分析器，读取刚才保存的文件
     analyzer = ModelAnalyzer('deep_geo_flow.pth')
     
-    # 创建img文件夹
-    os.makedirs('img', exist_ok=True)
+    # 计算升力系数和阻力系数
+    CL, CD = analyzer.compute_force_coefficients()
     
-    # 执行流场分析绘图并保存
-    analyzer.analyze_flow_field(resolution=80, save_dir='img')
+    # 生成流线图和 Cp 曲线
+    analyzer.plot_streamlines_and_cp()
     
-    # 检查梯度
-    analyzer.check_gradients()
+    # 生成压力场分布图
+    analyzer.plot_pressure_field()
 
 if __name__ == "__main__":
     main()
