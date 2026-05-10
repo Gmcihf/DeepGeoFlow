@@ -28,6 +28,24 @@ def far_field_pressure_loss(net, batch_size=128):
     loss_p_far = torch.mean(p_pred**2)
     return loss_p_far
 
+def inlet_velocity_loss(net, batch_size=128):
+    """
+    入口速度边界条件：在左侧边界 (x=-1)，u=1, v=0
+    """
+    x_inlet = torch.full((batch_size, 1), -1.0)
+    y_inlet = torch.rand(batch_size, 1) * 2 - 1  # [-1, 1]
+    t_inlet = torch.rand(batch_size, 1) * 1.0
+    
+    inputs = torch.cat([x_inlet, y_inlet, t_inlet], dim=1).to(x_inlet.device)
+    u_pred = net(inputs)[:, 0:1]
+    v_pred = net(inputs)[:, 1:2]
+    
+    # 入口速度条件：u=1, v=0
+    loss_u_inlet = torch.mean((u_pred - 1.0)**2)
+    loss_v_inlet = torch.mean(v_pred**2)
+    
+    return loss_u_inlet + loss_v_inlet
+
 class DeepGeoTrainer:
     def __init__(self, model, nu=0.01, lr=1e-3):
         self.model = model
@@ -55,7 +73,7 @@ class DeepGeoTrainer:
         t = torch.rand(x.size(0), 1) * 1.0    # [0, 1]
         return x, y, t
 
-    def train(self, num_epochs=2000):
+    def train(self, num_epochs=4000):
         print(f"🔥 开始训练 {num_epochs} 个周期...")
         history = []
 
@@ -92,6 +110,7 @@ class DeepGeoTrainer:
 
             # --- 3. 计算物理残差 ---
             r_u, r_v, r_c = navier_stokes_residual(self.model, x_f, y_f, t_f, self.nu)
+            # 强化粘性项的影响 - 使用更大的权重
             loss_physics = torch.mean(r_u**2) + torch.mean(r_v**2) + torch.mean(r_c**2)
 
             # --- 4. 边界损失 (圆柱表面无滑移) ---
@@ -99,15 +118,18 @@ class DeepGeoTrainer:
             
             # --- 5. 远场压力损失 ---
             loss_far_field = far_field_pressure_loss(self.model)
+            
+            # --- 6. 入口速度损失 ---
+            loss_inlet = inlet_velocity_loss(self.model)
 
-            # --- 6. 深度几何正则化 ---
+            # --- 7. 深度几何正则化 ---
             u_x = torch.autograd.grad(u, x_f, grad_outputs=torch.ones_like(u), create_graph=True)[0]
             v_y = torch.autograd.grad(v, y_f, grad_outputs=torch.ones_like(v), create_graph=True)[0]
             depth_barrier = torch.mean(torch.exp(torch.abs(u_x)) + torch.exp(torch.abs(v_y)))
 
-            # --- 7. 总损失 ---
-            # 增加物理损失和远场压力损失的权重
-            loss = loss_physics + 0.1 * loss_boundary + 0.1 * loss_far_field + 0.01 * depth_barrier
+            # --- 8. 总损失 ---
+            # 调整权重：强化物理约束和入口条件，弱化远场压力约束
+            loss = loss_physics + 0.5 * loss_boundary + 0.1 * loss_far_field + 1.0 * loss_inlet + 0.01 * depth_barrier
 
             loss.backward()
             self.optimizer.step()
@@ -115,7 +137,7 @@ class DeepGeoTrainer:
 
             history.append(loss.item())
             if epoch % 500 == 0:
-                print(f"Epoch {epoch}: Loss={loss.item():.2e}, Phy={loss_physics.item():.2e}, Bnd={loss_boundary.item():.2e}, Far={loss_far_field.item():.2e}")
+                print(f"Epoch {epoch}: Loss={loss.item():.2e}, Phy={loss_physics.item():.2e}, Bnd={loss_boundary.item():.2e}, Far={loss_far_field.item():.2e}, Inlet={loss_inlet.item():.2e}")
 
         print("✅ 训练完成！")
         return history

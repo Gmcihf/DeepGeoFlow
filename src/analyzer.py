@@ -90,7 +90,7 @@ class ModelAnalyzer:
         # 无量纲化系数
         # CD = Fx / (0.5 * rho * U_inf^2 * diameter)
         # CL = Fy / (0.5 * rho * U_inf^2 * diameter)
-        U_inf = 1.0
+        U_inf = 1.0  # 入口速度设为1.0
         denominator = 0.5 * rho * U_inf**2 * diameter
         
         CD = Fx.item() / denominator
@@ -105,7 +105,7 @@ class ModelAnalyzer:
     def plot_streamlines_and_cp(self, save_path="img/analysis_result.png"):
         """
         绘制流线图 (Streamlines) 和 压力系数曲线 (Cp)
-        使用直接的压力场计算 Cp，而不是速度场
+        使用直接的压力场计算 Cp，并进行量级检查
         """
         print("🎨 正在生成流线图和压力系数曲线...")
         
@@ -134,15 +134,36 @@ class ModelAnalyzer:
         # 3. 计算速度幅值 (用于流线颜色)
         Velocity = np.sqrt(u_pred**2 + v_pred**2)
         
-        # 4. 计算压力系数 Cp = (p - p_ref) / (0.5 * rho * U_inf^2)
-        # 假设 rho = 1, U_inf = 1, 所以分母 = 0.5
-        # 参考压力 p_ref 使用远场平均压力
-        far_field_mask = (np.abs(X) > 0.8) | (np.abs(Y) > 0.8)
-        p_ref = np.mean(p_pred[far_field_mask]) if np.any(far_field_mask) else 0.0
+        # 4. 量级检查和调试信息
+        U_inf_actual = np.mean(Velocity[np.abs(X + 1.0) < 0.1])  # 左侧边界平均速度
+        p_max = np.max(p_pred)
+        p_min = np.min(p_pred)
+        p_range = p_max - p_min
         
-        Cp_direct = (p_pred - p_ref) / 0.5  # 因为 0.5 * 1 * 1^2 = 0.5
+        print(f"🔍 量级检查:")
+        print(f"   入口速度 U_inf ≈ {U_inf_actual:.6f}")
+        print(f"   压力范围: [{p_min:.6f}, {p_max:.6f}]")
+        print(f"   压力差: {p_range:.6f}")
         
-        # 5. 提取圆柱表面的 Cp (半径 r=0.2)
+        # 5. 计算压力系数 Cp = (p - p_ref) / (0.5 * rho * U_inf^2)
+        # 使用实际的入口速度进行归一化
+        U_inf = max(U_inf_actual, 1e-6)  # 避免除零
+        rho = 1.0
+        
+        # 参考压力 p_ref 使用远场平均压力（右侧边界）
+        far_field_mask = (X > 0.8)  # 右侧远场
+        if np.any(far_field_mask):
+            p_ref = np.mean(p_pred[far_field_mask])
+        else:
+            p_ref = 0.0
+        
+        dynamic_pressure = 0.5 * rho * U_inf**2
+        Cp_direct = (p_pred - p_ref) / dynamic_pressure
+        
+        print(f"   动压 = {dynamic_pressure:.6e}")
+        print(f"   Cp 范围: [{np.min(Cp_direct):.6f}, {np.max(Cp_direct):.6f}]")
+        
+        # 6. 提取圆柱表面的 Cp (半径 r=0.2)
         theta = np.linspace(0, 2 * np.pi, 100)
         r = 0.2
         x_cyl = r * np.cos(theta)
