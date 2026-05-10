@@ -4,6 +4,30 @@ import matplotlib.pyplot as plt
 from .model import DeepGeoNet
 from .physics import navier_stokes_residual, is_inside_cylinder, cylinder_boundary_loss
 
+def far_field_pressure_loss(net, batch_size=128):
+    """
+    远场压力边界条件：在远离圆柱的区域，压力应该接近0
+    """
+    # 在边界附近采样远场点
+    x_far = torch.cat([
+        torch.rand(batch_size//4, 1) * 2 - 1,  # 左右边界
+        torch.full((batch_size//2, 1), -1.0),   # 左边界
+        torch.full((batch_size//4, 1), 1.0)     # 右边界  
+    ], dim=0)
+    y_far = torch.cat([
+        torch.full((batch_size//4, 1), -1.0),   # 下边界
+        torch.rand(batch_size//2, 1) * 2 - 1,   # 上下边界
+        torch.full((batch_size//4, 1), 1.0)     # 上边界
+    ], dim=0)
+    t_far = torch.rand(x_far.size(0), 1) * 1.0
+    
+    inputs = torch.cat([x_far, y_far, t_far], dim=1).to(x_far.device)
+    p_pred = net(inputs)[:, 2:3]  # 压力输出
+    
+    # 远场压力应该为0
+    loss_p_far = torch.mean(p_pred**2)
+    return loss_p_far
+
 class DeepGeoTrainer:
     def __init__(self, model, nu=0.01, lr=1e-3):
         self.model = model
@@ -13,11 +37,22 @@ class DeepGeoTrainer:
 
     def generate_collocation_points(self, N=5000):
         """
-        生成配位点
+        生成配位点，增加近壁区域的采样密度
         """
-        x = torch.rand(N, 1) * 2 - 1  # [-1, 1]
-        y = torch.rand(N, 1) * 2 - 1  # [-1, 1]
-        t = torch.rand(N, 1) * 1.0    # [0, 1]
+        # 主要区域采样
+        x_main = torch.rand(N//2, 1) * 2 - 1  # [-1, 1]
+        y_main = torch.rand(N//2, 1) * 2 - 1  # [-1, 1]
+        
+        # 近壁区域采样（在圆柱周围r∈[0.2, 0.4]的环形区域）
+        theta_near = torch.rand(N//2, 1) * 2 * np.pi
+        r_near = 0.2 + torch.rand(N//2, 1) * 0.2  # [0.2, 0.4]
+        x_near = r_near * torch.cos(theta_near)
+        y_near = r_near * torch.sin(theta_near)
+        
+        # 合并采样点
+        x = torch.cat([x_main, x_near], dim=0)
+        y = torch.cat([y_main, y_near], dim=0)
+        t = torch.rand(x.size(0), 1) * 1.0    # [0, 1]
         return x, y, t
 
     def train(self, num_epochs=2000):
@@ -61,14 +96,18 @@ class DeepGeoTrainer:
 
             # --- 4. 边界损失 (圆柱表面无滑移) ---
             loss_boundary = cylinder_boundary_loss(self.model)
+            
+            # --- 5. 远场压力损失 ---
+            loss_far_field = far_field_pressure_loss(self.model)
 
-            # --- 5. 深度几何正则化 ---
+            # --- 6. 深度几何正则化 ---
             u_x = torch.autograd.grad(u, x_f, grad_outputs=torch.ones_like(u), create_graph=True)[0]
             v_y = torch.autograd.grad(v, y_f, grad_outputs=torch.ones_like(v), create_graph=True)[0]
             depth_barrier = torch.mean(torch.exp(torch.abs(u_x)) + torch.exp(torch.abs(v_y)))
 
-            # --- 6. 总损失 ---
-            loss = loss_physics + 1.0 * loss_boundary + 0.01 * depth_barrier
+            # --- 7. 总损失 ---
+            # 增加物理损失和远场压力损失的权重
+            loss = loss_physics + 0.1 * loss_boundary + 0.1 * loss_far_field + 0.01 * depth_barrier
 
             loss.backward()
             self.optimizer.step()
@@ -76,7 +115,7 @@ class DeepGeoTrainer:
 
             history.append(loss.item())
             if epoch % 500 == 0:
-                print(f"Epoch {epoch}: Loss={loss.item():.2e}, Phy={loss_physics.item():.2e}, Bnd={loss_boundary.item():.2e}")
+                print(f"Epoch {epoch}: Loss={loss.item():.2e}, Phy={loss_physics.item():.2e}, Bnd={loss_boundary.item():.2e}, Far={loss_far_field.item():.2e}")
 
         print("✅ 训练完成！")
         return history

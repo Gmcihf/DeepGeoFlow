@@ -9,7 +9,8 @@ def is_inside_cylinder(x, y, center_x=0, center_y=0, radius=0.2):
 
 def cylinder_boundary_loss(net, batch_size=256):
     """
-    计算圆柱表面的边界损失 (无滑移条件: u=0, v=0)
+    计算圆柱表面的边界损失 
+    只包含无滑移条件 (u=0, v=0)，压力通过内部物理约束学习
     """
     # 使用极坐标在圆柱表面采样
     theta = torch.rand(batch_size, 1) * 2 * np.pi
@@ -20,7 +21,9 @@ def cylinder_boundary_loss(net, batch_size=256):
     t_c = torch.rand(batch_size, 1) * 1.0
     
     inputs = torch.cat([x_c, y_c, t_c], dim=1).to(x_c.device)
-    u_pred, v_pred, _ = net(inputs).split(1, dim=1)
+    outputs = net(inputs)
+    u_pred = outputs[:, 0:1]
+    v_pred = outputs[:, 1:2]
     
     # 无滑移边界条件：速度为0
     loss_u = torch.mean(u_pred**2)
