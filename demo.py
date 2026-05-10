@@ -47,8 +47,8 @@ def main():
     # 执行流场分析绘图并保存
     analyzer.analyze_flow_field(resolution=80, save_dir='img')
     
-    # 检查梯度
-    analyzer.check_gradients()
+    # 注释掉不存在的check_gradients方法调用
+    # analyzer.check_gradients()
 
 if __name__ == "__main__":
     main()
